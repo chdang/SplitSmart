@@ -1,8 +1,25 @@
 # SplitSmart
 
-SplitSmart is an Android app for USC students to record shared expenses in a group, split them fairly, and see who owes whom.
+SplitSmart is an Android app (Java) for USC students to record shared expenses in a group, split them fairly, and see who owes whom.
 
-Team 02 (DDACK), Project 2.2.
+Team 02 (DDACK), CSCI 310 Project 2.
+
+## Contents
+
+- [Running the app](#running-the-app)
+- [Project structure](#project-structure)
+- [Features](#features)
+  - [Accounts and profile (R1–R5)](#accounts-and-profile-r1r5)
+  - [Groups (R8, R18–R19)](#groups-r8-r18r19)
+  - [Expenses (R6–R11)](#expenses-r6r11)
+  - [Balances and settling up (R12–R14, R16)](#balances-and-settling-up-r12r14-r16)
+  - [History, search, and monthly summary (R15, R17)](#history-search-and-monthly-summary-r15-r17)
+  - [Receipts](#receipts)
+  - [Payment reminders](#payment-reminders)
+- [Money](#money)
+- [Database](#database)
+- [Tests](#tests)
+- [Team workflow](#team-workflow)
 
 ## Running the app
 
@@ -13,9 +30,19 @@ Team 02 (DDACK), Project 2.2.
 
 Log in with `tommy@usc.edu` and the password `password`.
 
-Accounts, groups, expenses, expense shares, and settlements are stored in SQLite on the device and survive closing the app. Expense creation, viewing, editing, and deletion use the real handler. Balances, history, and the monthly summary (Role 5) also use real data: they are recalculated from the stored expenses and settlements on every view, so edits, deletions, and new settlements show up right away.
+The database is seeded with five sample accounts (`tommy@usc.edu`, `alex@usc.edu`, `sam@usc.edu`, `jordan@usc.edu`, and `priya@usc.edu`), all with the password `password`, plus two sample groups with no expenses. Tommy owns "Apartment 4B", and Alex, Sam, and Jordan are members. Everything is stored in SQLite on the device and survives closing the app. Uninstalling the app clears local data, and the next launch recreates the sample accounts and groups.
 
-The database is seeded with five sample accounts (`tommy@usc.edu`, `alex@usc.edu`, `sam@usc.edu`, `jordan@usc.edu`, and `priya@usc.edu`), all with the password `password`, plus two sample groups with no expenses. New accounts can create groups and expenses. Uninstalling the app clears local data; the next launch recreates the sample accounts and groups.
+### Building from the command line
+
+Gradle 8.7 needs JDK 21 and fails on JDK 25. There is no `local.properties` in the repo, so set `ANDROID_HOME` yourself:
+
+```sh
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+./gradlew assembleDebug          # build the app
+./gradlew testDebugUnitTest      # unit + Robolectric tests
+./gradlew connectedAndroidTest   # Espresso tests (emulator must be running)
+```
 
 ## Project structure
 
@@ -23,12 +50,131 @@ The code follows the layers in our design document. Each layer only talks to the
 
 | Folder (`app/src/main/java/edu/usc/splitsmart/`) | Layer | What goes here |
 | --- | --- | --- |
-| `ui/` | Presentation | Activities, layouts, and adapters. No business rules. |
-| `logic/` | Business logic | Handler interfaces and their implementations: sessions, groups, expenses, balances. |
-| `repository/` | Database management | `UserRepository` and `GroupRepository`, the only code that talks to the database. |
-| `model/` | Data | Plain data classes: `User`, `Group`, `Expense`, `Settlement`, and so on. |
+| `ui/` | Presentation | Activities, layouts, and adapters, grouped by screen (`auth`, `group`, `expense`, `balance`, `report`, `reminder`, `profile`, `common`). No business rules. |
+| `logic/` | Business logic | Handler interfaces and their `Default…` implementations: sessions, sign-up, groups, expenses, balances, receipts, reminders. Also `SplitCalculator`. |
+| `repository/` | Database management | `UserRepository`, `GroupRepository`, `ReceiptRepository`, `ReminderRepository` and their SQLite implementations. The only code that talks to the database. |
+| `model/` | Data | Plain data classes: `User`, `Group`, `Expense`, `ExpenseShare`, `Settlement`, `Receipt`, `Reminder`, and so on. |
+| `fake/` | Test doubles | In-memory handlers used before the real ones existed. |
 
-Screens never call repositories directly. They call handlers through `AppServices`, which decides whether each handler is the real one or a fake.
+Screens never call repositories directly. They call handlers through `AppServices`, which decides whether each handler is the real one or a fake. Database work runs off the main thread, and callbacks come back on the main thread.
+
+## Features
+
+### Accounts and profile (R1–R5)
+
+- **Sign up** requires a full name, an `@usc.edu` email, a 10-digit USC ID, and a password of at least 8 characters, entered twice. Email and USC ID must be unique. Emails are compared case-insensitively, so `TOMMY@usc.edu` counts as a duplicate of `tommy@usc.edu`. Each error is shown on the field that caused it.
+- **Log in** with email and password, and **log out** from the profile screen. A wrong email or password shows one generic message, so the screen doesn't reveal which accounts exist.
+- Passwords are hashed with PBKDF2 (`PBKDF2WithHmacSHA256`) and a random salt per password (`PasswordHasher`). The iteration count is stored in the hash, so it can be raised later without breaking old accounts.
+- **Profile** lets you change your name. Email and USC ID are shown read-only, which is how they stay unchangeable.
+
+### Groups (R8, R18–R19)
+
+- Create a group with a name, an optional description, and members added by the email they signed up with. The creator becomes the **owner** and is added once, even if they type their own email. Duplicate emails are ignored. If any email doesn't belong to an account, every missing one is reported together. Names made only of spaces are rejected.
+- Only the owner can rename the group, edit its description, add members, or delete it. Other members see it read-only.
+- Deleting a group asks for confirmation first, then deletes its expenses, shares, settlements, receipts, and reminders for every member.
+- The group page lists expenses and links to Balances, Settle up, History, and Summary.
+
+### Expenses (R6–R11)
+
+- An expense has a description, amount, category (Food, Housing, Transportation, Entertainment, Other), payer, optional note, and the members it's split between.
+- **Split types:** equal, percentage, or exact amounts. A live preview shows each person's share, computed by the same `SplitCalculator` that saves it, so the preview always matches what's stored.
+- The creator can record a payment made by another member. Only the creator can edit or delete an expense, and changing the payer doesn't hand over edit rights.
+- The date is set when the expense is created and stays the same after edits. The form shows it read-only as "Date added", so editing an expense can't move it to a different month.
+- Editing keeps the expense ID, creator, creation time, and group, and replaces its shares in a single transaction. Deleting it also deletes its shares and receipts.
+
+`SplitCalculator.calculate(totalCents, splitType, allocations)` works without Android or a database. Use a `LinkedHashMap` to specify participant order.
+
+- **Equal:** leftover pennies go to the first participants ($10 / 3 → 3.34, 3.33, 3.33).
+- **Percentage:** must add up to exactly 10000 basis points (100%). Rounding pennies go to the largest fractional remainders, and ties go to whoever comes first.
+- **Exact:** the amounts must add up to the total.
+
+A share can be zero, but the total must be positive. All three modes handle totals up to `Long.MAX_VALUE` without overflowing. Percentage shares also store the original basis points, so reopening the edit form doesn't rebuild percentages from rounded cents.
+
+For reports, `ExpenseHandler.getExpenses(groupId, userId, fromDate, toDate, callback)` filters by user and date. Pass `null` for any filter you don't need. A user matches if they're the payer or a participant (a zero share counts), but not just because they created the expense. Both dates are inclusive. Results are sorted newest expense date first.
+
+### Balances and settling up (R12–R14, R16)
+
+- **Balances** shows how much you owe and how much you're owed in the group, plus your overall net position.
+- **Who owes whom** nets each pair of members against each other, so if A owes B $10 and B owes A $4, it shows one $6 debt.
+- Balances aren't stored. They're recalculated from expenses and settlements every time you open a balance screen, so edits, deletions, and new payments show up right away.
+- **Settle up** records a payment between you and another member. A toggle sets whether you paid them or they paid you, so either person can record it. A payment can't be more than what's actually owed, and it can have an optional note.
+- Whoever recorded a payment can **edit or delete** it from History. Anyone else sees it read-only, with a message saying who recorded it.
+- Expenses can still be edited after a settlement, even if that leaves someone with a negative balance. The checklist allows this approach.
+
+### History, search, and monthly summary (R15, R17)
+
+- **History** shows every expense and payment in the group in one list, each labeled Expense or Payment. You can:
+  - search by description, note, category, or member name,
+  - filter to All, Expenses, or Payments,
+  - sort by newest, oldest, largest amount, or smallest amount.
+- **Monthly summary** steps through months and shows the number of expenses, the total spent, and a breakdown by category. Expenses are grouped by the date they were created. Only group members can see a group's statistics.
+
+### Receipts
+
+The expense form has a Receipts section. While adding an expense, the creator can attach photos from the system photo picker. The photos are saved along with the expense. While editing, adding or deleting a receipt is saved right away. Tapping a thumbnail opens the full image.
+
+**Scan receipt** opens Google's document scanner from Google Play services. The scanner finds the receipt's edges, flattens and crops the image, and can capture up to five pages. Each page becomes its own receipt, and a multi-page scan is saved completely or not at all. On devices without Google Play services, the button opens the camera app instead. Neither option needs camera permission. The camera returns its photo through a `FileProvider` that can only reach one cache folder.
+
+Every member of the group can view receipts. Only the expense's creator can add or delete them, the same rule as for editing the expense. Photos are shrunk to 1600 px on the long side and stored as JPEG `BLOB`s (≤ 1 MB each) in the `receipts` table. Permission checks are in `DefaultReceiptHandler`, and the SQL is in `SqliteReceiptRepository`.
+
+### Payment reminders
+
+On the **Who owes whom** screen, each member who owes you money has a **Remind** button. After you confirm, they get an in-app reminder for the amount they owe you right now, after expenses and settlements are netted. Members who owe you nothing don't get the button. If they pay you back before you press it, you see a message and the balances refresh.
+
+Reminders you've received are under the bell icon on the groups screen, and a banner there shows how many are unread. Each reminder shows who sent it, the amount, the group, and the date. Unread reminders are bold and marked **New**, and you can mark each one read or unread. Tapping a reminder marks it read and opens that group's balances so you can settle up.
+
+A reminder keeps the amount from when it was sent. `DefaultReminderHandler` checks who can remind whom, using the balance netting from `DefaultUserGroupBalanceHandler`. Only the person who received a reminder can change whether it's read.
+
+## Money
+
+All amounts are stored as whole cents in a `long`, never as `double` or `float`. $12.50 is `1250`. Amounts with more than two decimal places are rejected (`Money.parseHundredths`). Percentages are stored in basis points: 25.5% is `2550`, and 100% is `10000`.
+
+## Database
+
+`SplitSmartDatabase` is SQLite. Each upgrade keeps existing data:
+
+| Version | Change |
+| --- | --- |
+| 1 | Users, groups, members, expenses, expense shares, settlements |
+| 2 | Optional stored percentage on expense shares |
+| 3 | Optional notes on expenses and settlements |
+| 4 | `receipts` table (JPEG `BLOB`, cascades with its expense) |
+| 5 | `reminders` table (cascades with its group) |
+
+## Tests
+
+```sh
+./gradlew testDebugUnitTest      # all JUnit + Robolectric tests (real SQLite)
+./gradlew connectedAndroidTest   # all Espresso tests
+```
+
+The unit tests cover split rounding, large amounts, invalid input, permission checks for the current user and the creator, inclusive date filters, data that survives reopening the database, share replacement and deletion, and transaction rollback. Each Espresso test resets the app first: it logs out, deletes `splitsmart.db`, and reinitializes the seeded data.
+
+### Project 2.4 testing contributions
+
+| Area | Black-box (Espresso, `app/src/androidTest/`) | White-box (JUnit/Robolectric, `app/src/test/`) | Writeup |
+| --- | --- | --- | --- |
+| User and group management (R1–R3, R8, R18–R19) | `UserGroupManagementEspressoTest` | `UserGroupManagementUnitTest` | [TESTING_WRITEUP_Darius.md](TESTING_WRITEUP_Darius.md) |
+| Expense management (R6–R8) | `ExpenseManagementEspressoTest` | `DefaultExpenseHandlerTest`, `ExpenseIntegrationTest` | — |
+| Balances (R12–R14) | `BalanceBlackBoxEspressoTest` | `BalanceCalculationWhiteBoxTest`, `DefaultUserGroupBalanceHandlerTest` | — |
+| Settlements and splitting (R9–R11, R16), tests 16–20 | `SettlementsAndSplittingBlackBoxTest` | `SettlementsAndSplittingWhiteBoxTest` | [kyuhong-tests-16-20.md](docs/testing/kyuhong-tests-16-20.md) ([PDF](output/pdf/splitsmart-kyuhong-tests-16-20.pdf)) |
+| History and monthly summary (R15, R17) | `HistoryMonthlyEspressoTest` | `HistoryMonthlyWhiteBoxTest`, `HistoryFilterWhiteBoxTest`, `MonthlyStatisticsTest` | — |
+| Receipts | `ReceiptManagementEspressoTest`, `ReceiptScanningEspressoTest` | `ReceiptIntegrationTest` | — |
+| Reminders | `PaymentReminderEspressoTest` | `ReminderIntegrationTest` | — |
+
+To run a single class, for example:
+
+```sh
+./gradlew :app:testDebugUnitTest --tests '*UserGroupManagementUnitTest'
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=edu.usc.splitsmart.UserGroupManagementEspressoTest
+```
+
+For JaCoCo coverage, add `:app:createDebugUnitTestCoverageReport`. The report is written to `app/build/reports/coverage/test/debug/index.html`. Unit test results are in `app/build/reports/tests/testDebugUnitTest/index.html`, and Espresso results are in `app/build/reports/androidTests/connected/debug/index.html`.
+
+Testing found and fixed these bugs: a group name made only of spaces was accepted; adding an email that already belonged to a member crashed after the rename had already been saved; and owner checks were missing from `updateGroup`/`deleteGroup`.
+
+**Emulator tips:** Espresso tests are slow on emulators (1–3 minutes each), and the first test after a cold boot can time out during setup, so rerun it alone to check. If every test fails with `RootViewWithoutFocusException`, a launcher "App Not Responding" dialog has probably taken focus. Check with `adb shell dumpsys window | grep mCurrentFocus`.
 
 ## Team workflow
 
@@ -39,57 +185,3 @@ Screens never call repositories directly. They call handlers through `AppService
 - Commit each working piece separately, with a message that says what it does.
 - Each requirement (R1–R19) has a GitHub issue. Write `Closes #<issue>` in the pull request that finishes it.
 - Changes to shared files (models, handler interfaces, `AppServices`) go in their own small pull request that the team agrees on.
-
-## Money
-
-All amounts are stored as whole cents in a `long`, never as `double` or `float`. $12.50 is `1250`. Percentages are stored in basis points: 25.5% is `2550`, and 100% is `10000`.
-
-## Expenses (Role 4, R6–R11)
-
-`DefaultExpenseHandler` uses the current session, validates group membership for the creator, payer, and every participant, and saves through `GroupRepository`. The creator can log a payment made by another member. Only the creator can edit or delete it; changing the payer does not transfer edit rights. Editing preserves the expense ID, creator, creation time, and group, and atomically replaces its shares. Deleting removes its shares too. Database work runs off the main thread, and callbacks return on the main thread.
-
-`SplitCalculator.calculate(totalCents, splitType, allocations)` works without Android or a database. Use a `LinkedHashMap` to specify participant order. Equal splits give leftover pennies to the first participants. Percentage splits require exactly 10000 basis points and give rounding pennies to the largest fractional remainders, breaking ties by participant order. Exact amounts must sum to the total. Zero shares are allowed, but totals must be positive. All three modes support totals up to `Long.MAX_VALUE` without overflowing.
-
-Percentage shares also retain the original basis points so reopening the edit form does not reconstruct percentages from rounded cents. Database version 2 adds this optional field without deleting existing data. Older shares without stored percentages use the form's reconstruction fallback. Share previews use the same calculator as saving.
-
-Role 5 can call `ExpenseHandler.getExpenses(groupId, userId, fromDate, toDate, callback)` to combine user and date filters. Each filter can be `null` to disable it. A user matches as payer or participant (including a zero share); being the creator alone does not match. Both date endpoints are inclusive and apply to the expense date, not the creation time. A reversed date range returns `INVALID_INPUT`. Results contain shares and sort by expense date descending, then creation time descending, then ID ascending for ties. The original unfiltered `getExpenses` method remains available.
-
-The existing `recordSettlement` entry point delegates to Role 3's real settlement repository. Role 5's balances and history read these persistent settlements from the same repository.
-
-## Receipts
-
-The expense form has a Receipts section. While adding an expense, the creator can attach photos from the system photo picker. Those photos are saved together with the expense. While editing, attaching or deleting a receipt is saved immediately. Tapping a thumbnail opens the full image.
-
-**Scan receipt** opens Google's document scanner from Google Play services. The scanner finds the receipt's edges, flattens and crops the image, and can capture up to five pages. Each page becomes its own receipt, and a multi-page scan is saved all together or not at all. On devices without Google Play services, the button opens the camera app instead. Neither path needs a camera permission. The camera hands its photo back through a `FileProvider` limited to one cache folder. Every member of the group can view receipts. Only the expense's creator can add or delete them, which is the same rule that applies to editing the expense.
-
-Photos are shrunk to 1600 px on the long side and stored as JPEG `BLOB`s (≤ 1 MB each) in the `receipts` table, which database version 4 adds. That table's `expense_id` foreign key cascades, so deleting an expense or its group also deletes its receipts. Permission checks are in `DefaultReceiptHandler`, and SQL is in `SqliteReceiptRepository`. `ReceiptIntegrationTest` (Robolectric, real SQLite) and `ReceiptManagementEspressoTest` (on-device, with the photo picker stubbed through Espresso-Intents) cover this. `ReceiptScanningEspressoTest` covers scanning through the camera fallback, because Espresso can't drive the document scanner, which runs in Play services.
-
-## Reminders
-
-On the **Who owes whom** screen, each member who owes you money has a **Remind** button. After you confirm, they get an in-app payment reminder for what they owe you right now, after expenses and settlements are netted. Members who owe you nothing don't get the button. If they pay you back before you press it, you see a message and the balances refresh.
-
-Reminders you've received are in the bell icon on the groups screen. A banner there shows how many are unread. Each reminder shows who sent it, the amount, the group, and the date it was sent. Unread reminders are bold and marked **New**. You can mark each one as read or unread. Tapping a reminder marks it read and opens that group's balances so you can settle up.
-
-Reminders are stored in the `reminders` table, which database version 5 adds. A reminder keeps the amount from when it was sent, and deleting its group deletes it. `DefaultReminderHandler` checks who may remind whom, reusing the balance netting from `DefaultUserGroupBalanceHandler`. Only the recipient can change a reminder's read state. `ReminderIntegrationTest` (Robolectric, real SQLite) and `PaymentReminderEspressoTest` (on-device) cover this.
-
-## Tests
-
-Run `./gradlew testDebugUnitTest` for split-calculator tests and Robolectric integration tests using SQLite. They cover rounding, large amounts, invalid inputs, current-user and creator permissions, inclusive filters, persistence after reopening, share replacement/deletion, and transaction rollback. Run `./gradlew assembleDebug` to build the app.
-
-### Project 2.4: Kyuhong's tests 16-20
-
-Kyuhong Lee's contribution covers settlements and expense splitting (R9-R11, R16): five Espresso black-box tests and five JUnit/Robolectric white-box tests. The numbered cases, rationale, results, coverage, and team-report handoff are in [the testing contribution](docs/testing/kyuhong-tests-16-20.md). The formatted report is [available as a PDF](output/pdf/splitsmart-kyuhong-tests-16-20.pdf).
-
-Use Gradle JDK 21. Run only the five white-box cases and generate their JaCoCo coverage:
-
-```bash
-./gradlew :app:testDebugUnitTest --tests '*SettlementsAndSplittingWhiteBoxTest' :app:createDebugUnitTestCoverageReport
-```
-
-Start a disposable emulator, then run only the five black-box cases:
-
-```bash
-./gradlew :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=edu.usc.splitsmart.ui.expense.SettlementsAndSplittingBlackBoxTest
-```
-
-The UI tests reset the app's local database and session before each case. Local test results are in `app/build/reports/tests/testDebugUnitTest/index.html`, UI results in `app/build/reports/androidTests/connected/debug/index.html`, and coverage in `app/build/reports/coverage/test/debug/index.html`. The initial baseline identified six group-owner fixture failures, which the team subsequently fixed on main. After integrating the latest main, the complete local suite passed all 73 tests; the app and instrumented-test APKs also built successfully. The five assigned Espresso cases were run separately on an emulator.
